@@ -33,6 +33,19 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image as PhotoImage
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -227,6 +240,7 @@ fun QuestionCard(q: Question) {
             } else {
                 Text(q.text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            PhotoBlock(q)
             Spacer(Modifier.height(12.dp))
             if (q.answers.isEmpty()) {
                 Text("Ответ не указан", color = MaterialTheme.colorScheme.error)
@@ -301,5 +315,137 @@ fun RowScope.Key(
     ) {
         if (icon) Icon(Icons.AutoMirrored.Rounded.Backspace, "Стереть", tint = fg)
         else Text(label, color = fg, fontSize = if (small) 13.sp else 24.sp, fontWeight = if (primary) FontWeight.Bold else FontWeight.Normal)
+    }
+}
+
+
+// ---------- фото к вопросам ----------
+
+object Photos {
+    private var index: org.json.JSONObject? = null
+
+    private fun idx(ctx: android.content.Context): org.json.JSONObject {
+        index?.let { return it }
+        val o = try {
+            org.json.JSONObject(ctx.assets.open("photos_index.json").bufferedReader().use { it.readText() })
+        } catch (e: Exception) {
+            org.json.JSONObject()
+        }
+        index = o
+        return o
+    }
+
+    fun refs(ctx: android.content.Context, q: Question): List<Pair<Long, Int>> {
+        val a = idx(ctx).optJSONArray(q.disc + "|" + q.num) ?: return emptyList()
+        return List(a.length()) { i ->
+            val p = a.getJSONArray(i)
+            Pair(p.getLong(0), p.getInt(1))
+        }
+    }
+
+    fun read(ctx: android.content.Context, off: Long, len: Int): ByteArray? {
+        try {
+            ctx.assets.openFd("photos.bin").use { fd ->
+                java.io.FileInputStream(fd.fileDescriptor).use { fis ->
+                    val ch = fis.channel
+                    ch.position(fd.startOffset + off)
+                    val buf = java.nio.ByteBuffer.allocate(len)
+                    while (buf.hasRemaining()) {
+                        if (ch.read(buf) < 0) break
+                    }
+                    return buf.array()
+                }
+            }
+        } catch (e: Exception) {
+            // запасной путь, если файл оказался сжатым
+        }
+        return try {
+            ctx.assets.open("photos.bin").use { s ->
+                var left = off
+                while (left > 0) {
+                    val n = s.skip(left)
+                    if (n <= 0) break
+                    left -= n
+                }
+                val b = ByteArray(len)
+                var got = 0
+                while (got < len) {
+                    val n = s.read(b, got, len - got)
+                    if (n < 0) break
+                    got += n
+                }
+                b
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+}
+
+@Composable
+fun PhotoBlock(q: Question) {
+    val ctx = LocalContext.current
+    val refs = remember(q.disc, q.num) { Photos.refs(ctx, q) }
+    if (refs.isNotEmpty()) {
+        var zoom by remember { mutableStateOf<Int?>(null) }
+        val bitmaps by produceState<List<android.graphics.Bitmap>>(emptyList(), q.disc, q.num) {
+            value = withContext(Dispatchers.IO) {
+                refs.mapNotNull { r ->
+                    Photos.read(ctx, r.first, r.second)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                }
+            }
+        }
+        Column(Modifier.fillMaxWidth()) {
+            bitmaps.forEachIndexed { i, bmp ->
+                PhotoImage(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { zoom = i }
+                )
+            }
+        }
+        val z = zoom
+        if (z != null) {
+            val bmp = bitmaps.getOrNull(z)
+            if (bmp != null) ZoomDialog(bmp) { zoom = null }
+        }
+    }
+}
+
+@Composable
+fun ZoomDialog(bmp: android.graphics.Bitmap, onClose: () -> Unit) {
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        var scale by remember { mutableStateOf(1f) }
+        var offset by remember { mutableStateOf(Offset.Zero) }
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            PhotoImage(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, pan, zoomChange, _ ->
+                            scale = (scale * zoomChange).coerceIn(1f, 5f)
+                            offset = if (scale <= 1f) Offset.Zero else offset + pan
+                        }
+                    }
+                    .graphicsLayer(
+                        scaleX = scale, scaleY = scale,
+                        translationX = offset.x, translationY = offset.y
+                    )
+            )
+            IconButton(onClick = onClose, modifier = Modifier.align(Alignment.TopEnd).padding(12.dp)) {
+                Icon(Icons.Rounded.Close, contentDescription = "Закрыть", tint = Color.White)
+            }
+        }
     }
 }
